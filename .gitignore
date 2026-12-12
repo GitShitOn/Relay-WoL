@@ -1,0 +1,13 @@
+# Dati personali: non vanno nel repository
+arduino/relay_wol_remote/config.h
+server/.env
+server/data/
+
+# Python
+__pycache__/
+*.pyc
+
+# Sistema / editor
+.DS_Store
+Thumbs.db
+.vscode/

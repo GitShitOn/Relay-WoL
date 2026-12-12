@@ -1,0 +1,17 @@
+services:
+  relay-monitor:
+    build: .
+    container_name: relay-monitor
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - TZ=Europe/Rome
+    ports:
+      # Porta per l'Arduino (HTTP semplice): deve essere raggiungibile da internet.
+      - "8081:8081"
+      # Pagina web: esposta solo sul server stesso, da pubblicare dietro un
+      # reverse proxy con HTTPS (vedi README). Se non hai un reverse proxy e vuoi
+      # provarla subito, cambia in "8080:8080" (ma senza HTTPS la password viaggia in chiaro).
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/data
