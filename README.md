@@ -138,6 +138,9 @@ Prima riga: IP dell'Arduino. Seconda riga, a rotazione ogni 3 secondi:
   `arduino/test/test_pin_spi` aiuta a capire se il problema è l'Arduino o lo shield.
 - **Connessione instabile** con il modulo a cavetti: di solito è l'alimentazione. Collega 5V e
   GND del modulo vicino a quelli dell'Arduino e usa un caricatore da almeno 1 A.
+- **PC sempre "acceso"**: i chip WIZnet saltano la richiesta ARP se la destinazione è la stessa
+  dell'invio precedente. Lo sketch, prima di ogni controllo, invia un byte in broadcast (porta 9999)
+  così la richiesta ARP verso il PC viene ripetuta davvero.
 
 ## Crediti
 
