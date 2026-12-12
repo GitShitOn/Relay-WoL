@@ -319,6 +319,12 @@ void checkPc() {
   if (millis() - lastPcCheck < PC_CHECK_MS) return;
   lastPcCheck = millis();
   byte probe = 0;
+  // I chip WIZnet saltano la richiesta ARP se la destinazione e' la stessa dell'invio
+  // precedente: il PC risulterebbe sempre acceso. Un byte in broadcast (che non usa ARP)
+  // cambia la destinazione, cosi' la richiesta ARP verso il PC viene ripetuta davvero.
+  udpOut.beginPacket(broadcastIp, 9999);
+  udpOut.write(&probe, 1);
+  udpOut.endPacket();
   udpOut.beginPacket(pcIp, WOL_PORT);
   udpOut.write(&probe, 1);
   int newState = (udpOut.endPacket() == 1) ? 1 : 0;
