@@ -139,6 +139,10 @@ Prima riga: IP dell'Arduino. Seconda riga, a rotazione ogni 3 secondi:
 - **Connessione instabile** con il modulo a cavetti: di solito è l'alimentazione. Collega 5V e
   GND del modulo vicino a quelli dell'Arduino e usa un caricatore da almeno 1 A.
 
+## Crediti
+
+Progetto realizzato con l'aiuto di [Claude](https://claude.ai), l'assistente AI di Anthropic: progettazione del circuito, sketch Arduino, server di monitoraggio e documentazione.
+
 ## Licenza
 
 Rilasciato con licenza MIT: vedi [`LICENSE`](LICENSE).
