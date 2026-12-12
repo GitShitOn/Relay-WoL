@@ -79,4 +79,26 @@ Poi apri la pagina web: il relay deve risultare **Online** e il PC **Spento**.
 - Accensioni inviate, pacchetti scartati, password errate, da quanto è acceso il relay,
   riavvii della rete e gli ultimi eventi (avvio, accensioni, PC acceso/spento).
 
+## Pulsante "Accendi il PC"
+
+Se nel file `.env` imposti `WOL_HOST`, sulla pagina compare il pulsante **Accendi il PC**.
+Il server invia il magic packet al router di casa, esattamente come l'app del telefono:
+il router lo inoltra all'Arduino, che controlla MAC e password e accende il PC.
+Non serve modificare l'Arduino.
+
+```
+WOL_HOST=casa.duckdns.org      # il DDNS di casa (lo stesso dell'app), NON quello del server
+WOL_PORT=9                     # la porta UDP inoltrata dal router all'Arduino
+PC_MAC=00:11:22:33:44:55       # come pcMac in config.h
+WOL_PASSWORD=3A:7F:12:C4:9B:E0 # come WOL_PASSWORD in config.h
+```
+
+Poi `docker compose up -d` per ricaricare il file. Nei log deve comparire
+"Pulsante di accensione attivo".
+
+- Il pulsante si disattiva quando il PC risulta già acceso.
+- Al massimo un'accensione ogni 30 secondi; ogni richiesta finisce negli eventi recenti.
+- Il pulsante funziona solo dalla pagina stessa: le richieste che arrivano da altri siti
+  vengono rifiutate.
+
 C'è anche `GET /api/state` (stessa password) che restituisce lo stato in JSON.

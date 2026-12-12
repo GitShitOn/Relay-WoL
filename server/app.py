@@ -11,10 +11,11 @@ import hmac
 import html
 import json
 import os
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 RELAY_TOKEN = os.environ.get("RELAY_TOKEN", "")
 WEB_USER = os.environ.get("WEB_USER", "admin")
@@ -25,12 +26,20 @@ DATA_FILE = os.environ.get("DATA_FILE", "/data/state.json")
 OFFLINE_AFTER = int(os.environ.get("OFFLINE_AFTER", "180"))  # secondi senza notizie
 MAX_EVENTS = 50
 
+# Pulsante "Accendi il PC": il server invia il magic packet al router di casa (come l'app del telefono).
+WOL_HOST = os.environ.get("WOL_HOST", "").strip()          # DDNS di casa, es. casa.duckdns.org
+WOL_PORT = int(os.environ.get("WOL_PORT", "9"))           # porta UDP inoltrata dal router all'Arduino
+PC_MAC = os.environ.get("PC_MAC", "").strip()              # es. 00:11:22:33:44:55
+WOL_PASSWORD = os.environ.get("WOL_PASSWORD", "").strip()  # SecureOn, es. 3A:7F:12:C4:9B:E0
+WAKE_MIN_INTERVAL = 30                                     # secondi tra due accensioni dal sito
+
 EVENT_LABELS = {
     "boot": "Relay avviato",
     "wol": "Accensione inviata al PC",
     "pc_on": "PC acceso",
     "pc_off": "PC spento",
     "net_restart": "Rete del relay riavviata",
+    "wake_web": "Accensione richiesta dal sito",
 }
 INT_FIELDS = ("uptime", "wol", "last_wol", "ignored", "badpw", "pc", "net_restarts", "report_fails")
 
@@ -60,6 +69,51 @@ def save_state():
 def add_event(kind, ts):
     state["events"].insert(0, {"t": ts, "kind": kind})
     del state["events"][MAX_EVENTS:]
+
+
+# --------------------------------------------------------------- wake on lan
+
+def parse_hex6(value, name):
+    """Converte "00:11:22:33:44:55" (o con -) in 6 byte."""
+    parts = value.replace("-", ":").split(":")
+    try:
+        data = bytes(int(p, 16) for p in parts)
+    except ValueError:
+        data = b""
+    if len(data) != 6 or any(len(p) != 2 for p in parts):
+        raise SystemExit(f"{name} non valido: servono 6 byte esadecimali, es. 3A:7F:12:C4:9B:E0")
+    return data
+
+
+WAKE_PACKET = None
+last_wake = 0
+
+
+def send_wake():
+    """Invia il magic packet al router di casa. Ritorna un messaggio di esito."""
+    global last_wake
+    now = time.time()
+    with lock:
+        if now - last_wake < WAKE_MIN_INTERVAL:
+            return "wait"
+        last_wake = now
+    try:
+        addr = socket.getaddrinfo(WOL_HOST, WOL_PORT, socket.AF_INET, socket.SOCK_DGRAM)[0][4]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            # 3 copie: e' UDP e qualcuna potrebbe perdersi; l'Arduino ignora i doppioni.
+            for _ in range(3):
+                s.sendto(WAKE_PACKET, addr)
+                time.sleep(0.2)
+    except OSError as e:
+        print(f"Invio accensione non riuscito: {e}", flush=True)
+        with lock:
+            last_wake = 0
+        return "error"
+    with lock:
+        add_event("wake_web", int(now))
+        save_state()
+    print(f"Accensione inviata a {WOL_HOST}:{WOL_PORT}", flush=True)
+    return "ok"
 
 
 # ------------------------------------------------------------------ ingest
@@ -133,7 +187,7 @@ def fmt_time(ts):
     return time.strftime("%d/%m %H:%M:%S", time.localtime(ts))
 
 
-def render_page():
+def render_page(msg=""):
     with lock:
         st = dict(state.get("status") or {})
         received = state.get("received_at")
@@ -165,6 +219,25 @@ def render_page():
     else:
         last_wol_txt = "nessuna dall'ultimo riavvio"
 
+    notices = {
+        "ok": ("ok", "Accensione inviata: il PC dovrebbe risultare acceso entro un minuto."),
+        "wait": ("warn", f"Accensione appena inviata: riprova tra {WAKE_MIN_INTERVAL} secondi."),
+        "error": ("bad", "Invio non riuscito: controlla WOL_HOST nel file .env e i log del container."),
+    }
+    notice_html = ""
+    if msg in notices:
+        cls, text = notices[msg]
+        notice_html = f'<p class="notice {cls}">{html.escape(text)}</p>'
+
+    wake_html = ""
+    if WAKE_PACKET:
+        pc_on = online and pc == 1
+        wake_html = (
+            '<form method="post" action="/wake" class="wake">'
+            f'<button type="submit"{" disabled" if pc_on else ""}>'
+            f'{"Il PC è già acceso" if pc_on else "Accendi il PC"}</button></form>'
+        )
+
     rows = [
         ("Ultimo contatto", f"{fmt_age(since)} fa" if since is not None else "-"),
         ("Accensioni inviate", f"{st.get('wol', 0)} (ultima: {last_wol_txt})"),
@@ -186,7 +259,7 @@ def render_page():
     return f"""<!DOCTYPE html>
 <html lang="it"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="30">
+<meta http-equiv="refresh" content="30;url=/">
 <title>Relay WoL</title>
 <style>
 body{{font-family:system-ui,sans-serif;background:#f5f4ef;color:#1d1d1b;margin:0;padding:16px}}
@@ -207,12 +280,19 @@ li:last-child{{border-bottom:0}}
 li span{{color:#6b6659;margin-right:10px;font-variant-numeric:tabular-nums}}
 h2{{font-size:15px;font-weight:600;margin:0 0 8px}}
 footer{{color:#8a8578;font-size:12px;margin-top:12px}}
+.wake{{margin:0 0 16px}}
+.wake button{{width:100%;padding:14px;font-size:16px;font-weight:600;border:0;border-radius:12px;background:#2f7d32;color:#fff;cursor:pointer}}
+.wake button:disabled{{background:#c9c5b8;color:#6b6659;cursor:default}}
+.notice{{padding:10px 14px;border-radius:12px;font-size:14px;margin:0 0 12px;background:#fff;border:1px solid #e4e1d6}}
+.notice.ok{{color:#2f7d32}} .notice.warn{{color:#a86b00}} .notice.bad{{color:#c62828}}
 </style></head><body><main>
 <h1>Relay Wake on LAN</h1>
+{notice_html}
 <div class="cards">
 <div class="card {relay_cls}"><small>Relay</small><b>{html.escape(relay_txt)}</b></div>
 <div class="card {pc_cls}"><small>PC</small><b>{html.escape(pc_txt)}</b></div>
 </div>
+{wake_html}
 <table>{rows_html}</table>
 <h2>Eventi recenti</h2>
 <ul>{ev_html}</ul>
@@ -247,24 +327,54 @@ class WebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _deny(self):
+        return self._send(401, "Accesso negato", "text/plain",
+                          {"WWW-Authenticate": 'Basic realm="Relay WoL"'})
+
+    def _same_origin(self):
+        # Il browser invia la password a ogni richiesta: senza questo controllo un altro
+        # sito potrebbe far premere il pulsante a tua insaputa (CSRF).
+        source = self.headers.get("Origin") or self.headers.get("Referer")
+        if not source:
+            return False
+        return urlsplit(source).netloc == self.headers.get("Host", "")
+
     def do_GET(self):
-        if self.path == "/health":
+        path = urlsplit(self.path)
+        if path.path == "/health":
             return self._send(200, "ok", "text/plain")
         if not self._authorized():
-            return self._send(401, "Accesso negato", "text/plain",
-                              {"WWW-Authenticate": 'Basic realm="Relay WoL"'})
-        if self.path == "/":
-            return self._send(200, render_page())
-        if self.path == "/api/state":
+            return self._deny()
+        if path.path == "/":
+            msg = parse_qs(path.query).get("wake", [""])[0]
+            return self._send(200, render_page(msg))
+        if path.path == "/api/state":
             with lock:
                 body = json.dumps(state)
             return self._send(200, body, "application/json")
         self._send(404, "Non trovato", "text/plain")
 
+    def do_POST(self):
+        if not self._authorized():
+            return self._deny()
+        if self.path != "/wake" or not WAKE_PACKET:
+            return self._send(404, "Non trovato", "text/plain")
+        if not self._same_origin():
+            return self._send(403, "Richiesta non permessa", "text/plain")
+        result = send_wake()
+        self._send(303, "", "text/plain", {"Location": f"/?wake={result}"})
+
 
 def main():
+    global WAKE_PACKET
     if not RELAY_TOKEN or not WEB_PASS:
         raise SystemExit("Imposta RELAY_TOKEN e WEB_PASS (file .env).")
+    if WOL_HOST and PC_MAC:
+        mac = parse_hex6(PC_MAC, "PC_MAC")
+        WAKE_PACKET = b"\xff" * 6 + mac * 16
+        if WOL_PASSWORD:
+            WAKE_PACKET += parse_hex6(WOL_PASSWORD, "WOL_PASSWORD")
+        print(f"Pulsante di accensione attivo (verso {WOL_HOST}:{WOL_PORT})", flush=True)
     load_state()
     ingest = ThreadingHTTPServer(("0.0.0.0", INGEST_PORT), IngestHandler)
     web = ThreadingHTTPServer(("0.0.0.0", WEB_PORT), WebHandler)
