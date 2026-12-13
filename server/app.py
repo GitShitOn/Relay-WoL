@@ -1,37 +1,45 @@
-"""Relay WoL monitor.
+"""Relay WoL: server di controllo.
 
-Riceve lo stato inviato dall'Arduino (HTTP, porta INGEST_PORT) e mostra una
-pagina web protetta da password (porta WEB_PORT) con lo stato del relay e del PC.
+L'Arduino contatta questo server ogni pochi secondi (HTTP, porta INGEST_PORT):
+invia lo stato e riceve l'eventuale comando di accensione del PC. La pagina web
+(porta WEB_PORT, protetta da password) mostra lo stato e ha il pulsante
+"Accendi il PC".
+
+Sicurezza del canale con l'Arduino (che non supporta HTTPS):
+- ogni richiesta e' firmata con HMAC-SHA256 e la chiave condivisa RELAY_KEY;
+- ogni richiesta deve contenere il nonce dato dal server nella risposta
+  precedente: una richiesta intercettata non si puo' riusare;
+- ogni risposta e' firmata insieme alla firma della richiesta a cui risponde:
+  una vecchia risposta (per esempio un vecchio "accendi") non vale per una
+  richiesta nuova.
 
 Solo libreria standard di Python: nessuna dipendenza da installare.
 """
 
 import base64
+import hashlib
 import hmac
 import html
 import json
 import os
-import socket
+import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-RELAY_TOKEN = os.environ.get("RELAY_TOKEN", "")
+RELAY_KEY_HEX = os.environ.get("RELAY_KEY", "").strip()
 WEB_USER = os.environ.get("WEB_USER", "admin")
 WEB_PASS = os.environ.get("WEB_PASS", "")
 INGEST_PORT = int(os.environ.get("INGEST_PORT", "8081"))
 WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
 DATA_FILE = os.environ.get("DATA_FILE", "/data/state.json")
-OFFLINE_AFTER = int(os.environ.get("OFFLINE_AFTER", "180"))  # secondi senza notizie
+OFFLINE_AFTER = int(os.environ.get("OFFLINE_AFTER", "30"))  # secondi senza notizie (l'Arduino chiama ogni 5 s)
 MAX_EVENTS = 50
-
-# Pulsante "Accendi il PC": il server invia il magic packet al router di casa (come l'app del telefono).
-WOL_HOST = os.environ.get("WOL_HOST", "").strip()          # DDNS di casa, es. casa.duckdns.org
-WOL_PORT = int(os.environ.get("WOL_PORT", "9"))           # porta UDP inoltrata dal router all'Arduino
-PC_MAC = os.environ.get("PC_MAC", "").strip()              # es. 00:11:22:33:44:55
-WOL_PASSWORD = os.environ.get("WOL_PASSWORD", "").strip()  # SecureOn, es. 3A:7F:12:C4:9B:E0
-WAKE_MIN_INTERVAL = 30                                     # secondi tra due accensioni dal sito
+WAKE_MIN_INTERVAL = 30   # secondi tra due accensioni dal sito
+WAKE_TTL = 60            # un comando non ritirato dal relay entro questo tempo scade
+SAVE_EVERY = 60          # salvataggio dello stato su disco (subito se c'e' un evento)
+BAD_SIG_EVENT_EVERY = 600
 
 EVENT_LABELS = {
     "boot": "Relay avviato",
@@ -40,15 +48,24 @@ EVENT_LABELS = {
     "pc_off": "PC spento",
     "net_restart": "Rete del relay riavviata",
     "wake_web": "Accensione richiesta dal sito",
+    "wake_expired": "Richiesta di accensione scaduta: il relay non l'ha ritirata",
+    "bad_sig": "Ricevuta una richiesta con firma non valida",
 }
-INT_FIELDS = ("uptime", "wol", "last_wol", "ignored", "badpw", "pc", "net_restarts", "report_fails")
+INT_FIELDS = ("b", "q", "uptime", "wol", "last_wol", "pc", "net_restarts", "report_fails")
 
+RELAY_KEY = b""
 lock = threading.Lock()
-state = {"received_at": None, "status": {}, "events": []}
+state = {"received_at": None, "status": {}, "events": [], "bad_sig": 0}
+runtime = {
+    "nonce": secrets.token_hex(8),  # il prossimo nonce valido per l'Arduino
+    "pending_wake": None,           # quando e' stato premuto il pulsante (in attesa del relay)
+    "last_press": 0,
+    "last_save": 0,
+    "last_bad_sig_event": 0,
+}
 
 
 def load_state():
-    global state
     try:
         with open(DATA_FILE, encoding="utf-8") as f:
             data = json.load(f)
@@ -64,6 +81,7 @@ def save_state():
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f)
     os.replace(tmp, DATA_FILE)
+    runtime["last_save"] = time.time()
 
 
 def add_event(kind, ts):
@@ -71,52 +89,24 @@ def add_event(kind, ts):
     del state["events"][MAX_EVENTS:]
 
 
-# --------------------------------------------------------------- wake on lan
-
-def parse_hex6(value, name):
-    """Converte "00:11:22:33:44:55" (o con -) in 6 byte."""
-    parts = value.replace("-", ":").split(":")
-    try:
-        data = bytes(int(p, 16) for p in parts)
-    except ValueError:
-        data = b""
-    if len(data) != 6 or any(len(p) != 2 for p in parts):
-        raise SystemExit(f"{name} non valido: servono 6 byte esadecimali, es. 3A:7F:12:C4:9B:E0")
-    return data
+def sign(text):
+    return hmac.new(RELAY_KEY, text.encode("ascii"), hashlib.sha256).hexdigest()
 
 
-WAKE_PACKET = None
-last_wake = 0
+def relay_online(now):
+    received = state.get("received_at")
+    return received is not None and now - received <= OFFLINE_AFTER
 
 
-def send_wake():
-    """Invia il magic packet al router di casa. Ritorna un messaggio di esito."""
-    global last_wake
-    now = time.time()
-    with lock:
-        if now - last_wake < WAKE_MIN_INTERVAL:
-            return "wait"
-        last_wake = now
-    try:
-        addr = socket.getaddrinfo(WOL_HOST, WOL_PORT, socket.AF_INET, socket.SOCK_DGRAM)[0][4]
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            # 3 copie: e' UDP e qualcuna potrebbe perdersi; l'Arduino ignora i doppioni.
-            for _ in range(3):
-                s.sendto(WAKE_PACKET, addr)
-                time.sleep(0.2)
-    except OSError as e:
-        print(f"Invio accensione non riuscito: {e}", flush=True)
-        with lock:
-            last_wake = 0
-        return "error"
-    with lock:
-        add_event("wake_web", int(now))
+def expire_wake(now):
+    pending = runtime["pending_wake"]
+    if pending is not None and now - pending > WAKE_TTL:
+        runtime["pending_wake"] = None
+        add_event("wake_expired", int(now))
         save_state()
-    print(f"Accensione inviata a {WOL_HOST}:{WOL_PORT}", flush=True)
-    return "ok"
 
 
-# ------------------------------------------------------------------ ingest
+# ------------------------------------------------------- canale con l'Arduino
 
 class IngestHandler(BaseHTTPRequestHandler):
     server_version = "relay-monitor"
@@ -124,26 +114,41 @@ class IngestHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # niente log a ogni richiesta dell'Arduino
 
-    def _reply(self, code):
+    def _reply(self, code, body=""):
+        data = body.encode("ascii")
         self.send_response(code)
-        self.send_header("Content-Length", "0")
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
         self.end_headers()
+        self.wfile.write(data)
 
     def do_POST(self):
-        if self.path != "/api/status":
+        if self.path != "/api/poll":
             return self._reply(404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             return self._reply(400)
-        if length <= 0 or length > 2048:
+        if length <= 0 or length > 1024:
             return self._reply(400)
-        form = parse_qs(self.rfile.read(length).decode("ascii", "replace"))
-        token = form.get("token", [""])[0]
-        if not RELAY_TOKEN or not hmac.compare_digest(token, RELAY_TOKEN):
+        raw = self.rfile.read(length).decode("ascii", "replace")
+
+        # Firma della richiesta: "...campi...&h=<hmac dei campi>"
+        signed, sep, req_mac = raw.rpartition("&h=")
+        req_mac = req_mac.strip().lower()
+        if not sep or not hmac.compare_digest(sign(signed), req_mac):
+            now = time.time()
+            with lock:
+                state["bad_sig"] = state.get("bad_sig", 0) + 1
+                if now - runtime["last_bad_sig_event"] > BAD_SIG_EVENT_EVERY:
+                    runtime["last_bad_sig_event"] = now
+                    add_event("bad_sig", int(now))
+                save_state()
+            print(f"Firma non valida da {self.client_address[0]}", flush=True)
             return self._reply(403)
 
+        form = parse_qs(signed)
         status = {}
         for key in INT_FIELDS:
             try:
@@ -152,28 +157,51 @@ class IngestHandler(BaseHTTPRequestHandler):
                 status[key] = -1
         status["ip"] = form.get("ip", [""])[0][:15]
         event = form.get("event", ["status"])[0][:20]
+        nonce = form.get("n", [""])[0]
 
-        now = int(time.time())
+        now = time.time()
         with lock:
-            prev = state.get("status") or {}
-            if event in EVENT_LABELS:
-                add_event(event, now)
-            if prev and status["net_restarts"] > prev.get("net_restarts", 0):
-                add_event("net_restart", now)
-            state["status"] = status
-            state["received_at"] = now
-            save_state()
-        self._reply(204)
+            # Il nonce vale una volta sola: una richiesta copiata non viene accettata.
+            accepted = hmac.compare_digest(nonce, runtime["nonce"])
+            runtime["nonce"] = secrets.token_hex(8)
+            wake = 0
+            if accepted:
+                prev = state.get("status") or {}
+                changed = event != "status"
+                if event in EVENT_LABELS:
+                    add_event(event, int(now))
+                if prev and prev.get("b") == status["b"] and status["net_restarts"] > prev.get("net_restarts", 0):
+                    add_event("net_restart", int(now))
+                    changed = True
+                state["status"] = status
+                state["received_at"] = int(now)
+
+                pending = runtime["pending_wake"]
+                if pending is not None:
+                    last_wol = status["last_wol"]
+                    if event == "wol" or (last_wol >= 0 and now - last_wol >= pending - 2):
+                        runtime["pending_wake"] = None  # il relay ha gia' acceso il PC
+                    else:
+                        expire_wake(now)
+                if runtime["pending_wake"] is not None:
+                    wake = 1
+                if changed or now - runtime["last_save"] >= SAVE_EVERY:
+                    save_state()
+            body = f"n={runtime['nonce']}&ok={int(accepted)}&w={wake}"
+
+        # La firma della risposta include la firma della richiesta.
+        self._reply(200, f"{body}&h={sign(req_mac + '&' + body)}")
 
     def do_GET(self):
         self._reply(404)
 
 
-# --------------------------------------------------------------------- web
+# ---------------------------------------------------------------- pagina web
 
 def fmt_age(seconds):
     if seconds is None or seconds < 0:
         return "-"
+    seconds = int(seconds)
     if seconds < 60:
         return f"{seconds} s"
     if seconds < 3600:
@@ -187,14 +215,25 @@ def fmt_time(ts):
     return time.strftime("%d/%m %H:%M:%S", time.localtime(ts))
 
 
+NOTICES = {
+    "queued": ("ok", "Comando inviato: il relay lo ritira entro pochi secondi e accende il PC."),
+    "offline": ("warn", f"Comando in coda, ma il relay non risponde: se non si ricollega entro {WAKE_TTL} secondi la richiesta scade."),
+    "wait": ("warn", f"Accensione appena richiesta: riprova tra {WAKE_MIN_INTERVAL} secondi."),
+    "pending": ("warn", "C'è già una richiesta di accensione in attesa del relay."),
+}
+
+
 def render_page(msg=""):
+    now = int(time.time())
     with lock:
+        expire_wake(now)
         st = dict(state.get("status") or {})
         received = state.get("received_at")
         events = list(state.get("events") or [])
-    now = int(time.time())
+        bad_sig = state.get("bad_sig", 0)
+        pending = runtime["pending_wake"]
+        online = relay_online(now)
     since = now - received if received else None
-    online = since is not None and since <= OFFLINE_AFTER
 
     if not received:
         relay_txt, relay_cls = "Nessun dato ricevuto", "warn"
@@ -219,33 +258,30 @@ def render_page(msg=""):
     else:
         last_wol_txt = "nessuna dall'ultimo riavvio"
 
-    notices = {
-        "ok": ("ok", "Accensione inviata: il PC dovrebbe risultare acceso entro un minuto."),
-        "wait": ("warn", f"Accensione appena inviata: riprova tra {WAKE_MIN_INTERVAL} secondi."),
-        "error": ("bad", "Invio non riuscito: controlla WOL_HOST nel file .env e i log del container."),
-    }
     notice_html = ""
-    if msg in notices:
-        cls, text = notices[msg]
+    if msg in NOTICES:
+        cls, text = NOTICES[msg]
         notice_html = f'<p class="notice {cls}">{html.escape(text)}</p>'
 
-    wake_html = ""
-    if WAKE_PACKET:
-        pc_on = online and pc == 1
-        wake_html = (
-            '<form method="post" action="/wake" class="wake">'
-            f'<button type="submit"{" disabled" if pc_on else ""}>'
-            f'{"Il PC è già acceso" if pc_on else "Accendi il PC"}</button></form>'
-        )
+    pc_on = online and pc == 1
+    if pending is not None:
+        label, disabled = f"In attesa del relay… ({fmt_age(now - pending)})", True
+    elif pc_on:
+        label, disabled = "Il PC è già acceso", True
+    else:
+        label, disabled = "Accendi il PC", False
+    wake_html = (
+        '<form method="post" action="/wake" class="wake">'
+        f'<button type="submit"{" disabled" if disabled else ""}>{html.escape(label)}</button></form>'
+    )
 
     rows = [
         ("Ultimo contatto", f"{fmt_age(since)} fa" if since is not None else "-"),
         ("Accensioni inviate", f"{st.get('wol', 0)} (ultima: {last_wol_txt})"),
-        ("Pacchetti scartati", str(st.get("ignored", 0))),
-        ("Password errate", str(st.get("badpw", 0))),
         ("Relay acceso da", fmt_age(st.get("uptime"))),
         ("Riavvii della rete", str(st.get("net_restarts", 0))),
-        ("Invii falliti", str(st.get("report_fails", 0))),
+        ("Contatti falliti", str(st.get("report_fails", 0))),
+        ("Firme non valide", str(bad_sig)),
         ("IP locale", st.get("ip") or "-"),
     ]
     rows_html = "".join(
@@ -255,11 +291,12 @@ def render_page(msg=""):
         f"<li><span>{fmt_time(e['t'])}</span>{html.escape(EVENT_LABELS.get(e['kind'], e['kind']))}</li>"
         for e in events[:20]
     ) or "<li>Nessun evento</li>"
+    refresh = 5 if pending is not None else 30
 
     return f"""<!DOCTYPE html>
 <html lang="it"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="30;url=/">
+<meta http-equiv="refresh" content="{refresh};url=/">
 <title>Relay WoL</title>
 <style>
 body{{font-family:system-ui,sans-serif;background:#f5f4ef;color:#1d1d1b;margin:0;padding:16px}}
@@ -296,8 +333,25 @@ footer{{color:#8a8578;font-size:12px;margin-top:12px}}
 <table>{rows_html}</table>
 <h2>Eventi recenti</h2>
 <ul>{ev_html}</ul>
-<footer>Aggiornata alle {fmt_time(now)}, si ricarica ogni 30 secondi.</footer>
+<footer>Aggiornata alle {fmt_time(now)}, si ricarica ogni {refresh} secondi.</footer>
 </main></body></html>"""
+
+
+def request_wake():
+    now = time.time()
+    with lock:
+        expire_wake(now)
+        if runtime["pending_wake"] is not None:
+            return "pending"
+        if now - runtime["last_press"] < WAKE_MIN_INTERVAL:
+            return "wait"
+        runtime["pending_wake"] = now
+        runtime["last_press"] = now
+        add_event("wake_web", int(now))
+        save_state()
+        online = relay_online(now)
+    print("Accensione richiesta dal sito", flush=True)
+    return "queued" if online else "offline"
 
 
 class WebHandler(BaseHTTPRequestHandler):
@@ -357,29 +411,29 @@ class WebHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._authorized():
             return self._deny()
-        if self.path != "/wake" or not WAKE_PACKET:
+        if self.path != "/wake":
             return self._send(404, "Non trovato", "text/plain")
         if not self._same_origin():
             return self._send(403, "Richiesta non permessa", "text/plain")
-        result = send_wake()
+        result = request_wake()
         self._send(303, "", "text/plain", {"Location": f"/?wake={result}"})
 
 
 def main():
-    global WAKE_PACKET
-    if not RELAY_TOKEN or not WEB_PASS:
-        raise SystemExit("Imposta RELAY_TOKEN e WEB_PASS (file .env).")
-    if WOL_HOST and PC_MAC:
-        mac = parse_hex6(PC_MAC, "PC_MAC")
-        WAKE_PACKET = b"\xff" * 6 + mac * 16
-        if WOL_PASSWORD:
-            WAKE_PACKET += parse_hex6(WOL_PASSWORD, "WOL_PASSWORD")
-        print(f"Pulsante di accensione attivo (verso {WOL_HOST}:{WOL_PORT})", flush=True)
+    global RELAY_KEY
+    try:
+        RELAY_KEY = bytes.fromhex(RELAY_KEY_HEX)
+    except ValueError:
+        RELAY_KEY = b""
+    if len(RELAY_KEY) != 32 or not any(RELAY_KEY):
+        raise SystemExit("Imposta RELAY_KEY nel file .env: 64 cifre esadecimali (openssl rand -hex 32).")
+    if not WEB_PASS:
+        raise SystemExit("Imposta WEB_PASS nel file .env.")
     load_state()
     ingest = ThreadingHTTPServer(("0.0.0.0", INGEST_PORT), IngestHandler)
     web = ThreadingHTTPServer(("0.0.0.0", WEB_PORT), WebHandler)
     threading.Thread(target=ingest.serve_forever, daemon=True).start()
-    print(f"Ricezione dati dall'Arduino sulla porta {INGEST_PORT}, pagina web sulla porta {WEB_PORT}", flush=True)
+    print(f"Canale con l'Arduino sulla porta {INGEST_PORT}, pagina web sulla porta {WEB_PORT}", flush=True)
     web.serve_forever()
 
 

@@ -1,15 +1,19 @@
 // =====================================================================
-//  Relay Wake on LAN con monitoraggio remoto
+//  Relay Wake on LAN con server di controllo
 //  Arduino Uno + modulo Ethernet W5500 + LCD 1602 + LED
 // =====================================================================
 //
 // Cosa fa:
-//  - riceve dal router (porta UDP 9) il magic packet inviato dal telefono,
-//    controlla MAC e password e lo ritrasmette in broadcast: il PC si accende;
+//  - ogni 5 secondi chiede al tuo server se deve accendere il PC e gli invia lo
+//    stato; se il server lo chiede, manda il magic packet in broadcast e il PC
+//    si accende. Il server non ha bisogno di raggiungere l'Arduino: sul router
+//    di casa non serve aprire nessuna porta;
+//  - ogni messaggio, nei due sensi, e' firmato con HMAC-SHA256 e una chiave
+//    segreta (RELAY_KEY in config.h). Il server cambia a ogni risposta un numero
+//    usa e getta (nonce) e firma le risposte legandole alla richiesta: i messaggi
+//    intercettati non si possono ne' falsificare ne' riusare;
 //  - ogni 30 secondi controlla se il PC e' acceso (richiesta ARP: Windows
 //    risponde anche con il firewall attivo);
-//  - ogni 60 secondi, e subito dopo ogni accensione, invia lo stato al tuo
-//    server (HTTP), che lo mostra in una pagina web consultabile da fuori casa;
 //  - si ripara da solo (cavo, modulo, DHCP) e un watchdog lo riavvia se si blocca.
 //
 // Collegamenti:
@@ -22,8 +26,7 @@
 //
 // LED:
 //  3 lampeggi            = accensione inviata al PC
-//  1 lampo breve         = pacchetto scartato (non valido, password errata, troppo presto)
-//  lampo brevissimo/min  = stato inviato al server correttamente
+//  lampo brevissimo/min  = contatto con il server riuscito
 //  lampeggio lento       = rete assente o cavo scollegato
 //
 // DA CONFIGURARE: copia config.example.h in config.h e inserisci i tuoi dati.
@@ -33,21 +36,22 @@
 #include <EthernetUdp.h>
 #include <Dns.h>
 #include <LiquidCrystal.h>
+#include <EEPROM.h>
 #include <avr/wdt.h>
+#include "hmac_sha256.h"
 
 // ============================ CONFIGURAZIONE ============================
-// I dati personali (MAC e IP del PC, password, server, token) stanno in config.h,
+// I dati personali (MAC e IP del PC, server, chiave) stanno in config.h,
 // che NON va caricato su git. Copia config.example.h in config.h e modificalo.
 #include "config.h"
 
-const unsigned int LISTEN_PORT = 9;
 const unsigned int WOL_PORT = 9;
 const unsigned int SEND_PORT = 8888;
 
-const unsigned long DUPLICATE_WINDOW_MS = 5000UL;    // copie dello stesso comando: ignorate in silenzio
+const unsigned long POLL_MS = 5000UL;                // contatto con il server
+const unsigned long POLL_RETRY_MS = 15000UL;         // ...piu' rado se il server non risponde
 const unsigned long MIN_WOL_INTERVAL_MS = 30000UL;   // al massimo un'accensione ogni 30 s
 const unsigned long PC_CHECK_MS = 30000UL;           // controllo PC acceso
-const unsigned long REPORT_INTERVAL_MS = 60000UL;    // invio stato al server
 const unsigned long DNS_REFRESH_MS = 3600000UL;      // rilegge l'IP del server ogni ora
 const unsigned long LINK_CHECK_MS = 2000UL;
 const unsigned long CHIP_CHECK_MS = 60000UL;
@@ -67,20 +71,25 @@ const int BACKLIGHT_PIN = 9;
 
 LiquidCrystal lcd(7, 8, A0, A1, A2, A3);  // RS, E, D4, D5, D6, D7
 
-EthernetUDP udpIn;
 EthernetUDP udpOut;
 IPAddress broadcastIp;
 IPAddress serverIp;
 bool serverIpValid = false;
-byte buf[128];
 
 enum NetState { NET_DOWN, NET_UP, NET_NO_LINK };
 NetState netState = NET_DOWN;
 bool noHardware = false;
 
+// Sicurezza: chiave, numero di avvio (in EEPROM, cresce a ogni accensione dell'Arduino),
+// numero del messaggio e nonce ricevuto dal server per la richiesta successiva.
+uint8_t relayKey[32];
+bool keyOk = false;
+uint32_t bootCount = 0;
+uint32_t seq = 0;
+char nonce[17] = "0";
+bool wakeRequested = false;
+
 unsigned int wolCount = 0;
-unsigned int ignoredCount = 0;
-unsigned int badPwCount = 0;
 unsigned int netRestarts = 0;
 unsigned int reportFails = 0;
 unsigned long lastWolMs = 0;
@@ -90,7 +99,7 @@ bool lastReportOk = false;
 bool everReported = false;
 
 unsigned long lastNetAttempt = 0, lastLinkCheck = 0, lastChipCheck = 0, lastMaintain = 0;
-unsigned long lastPcCheck = 0, lastReport = 0, lastDns = 0, lastPage = 0;
+unsigned long lastPcCheck = 0, lastPoll = 0, lastDns = 0, lastPage = 0, lastBlinkMs = 0;
 unsigned long backlightOnSince = 0, msgUntil = 0;
 byte chipFailures = 0;
 byte page = 0;
@@ -141,8 +150,7 @@ void showStatus() {
   int n = 0;
   if (page == 0) {
     if (!hasWol) {
-      n = lcd.print(F("In ascolto :"));
-      n += lcd.print(LISTEN_PORT);
+      n = lcd.print(F("Pronto"));
     } else {
       n = lcd.print(F("WoL #"));
       n += lcd.print(wolCount);
@@ -157,7 +165,8 @@ void showStatus() {
     else n += lcd.print(F("?"));
   } else {
     n = lcd.print(F("Server: "));
-    if (!everReported && reportFails == 0) n += lcd.print(F("..."));
+    if (!keyOk) n += lcd.print(F("chiave?"));
+    else if (!everReported && reportFails == 0) n += lcd.print(F("..."));
     else n += lcd.print(lastReportOk ? F("OK") : F("errore"));
   }
   for (int i = n; i < 16; i++) lcd.print(' ');
@@ -221,7 +230,6 @@ bool startNetwork() {
   wdt_disable();
   lcdLine(1, F("Avvio rete..."));
   Serial.println(F("Avvio rete (DHCP)..."));
-  udpIn.stop();
   udpOut.stop();
   Ethernet.init(CS_PIN);
   bool ok = Ethernet.begin(arduinoMac, 10000UL, 4000UL);
@@ -234,14 +242,13 @@ bool startNetwork() {
     IPAddress ip = Ethernet.localIP();
     IPAddress mask = Ethernet.subnetMask();
     for (int i = 0; i < 4; i++) broadcastIp[i] = ip[i] | (~mask[i] & 0xFF);
-    udpIn.begin(LISTEN_PORT);
     udpOut.begin(SEND_PORT);
     netState = NET_UP;
     digitalWrite(LED_PIN, LOW);
     Serial.print(F("  IP: ")); Serial.println(ip);
     resolveServer();
     lastPcCheck = now - PC_CHECK_MS + 2000UL;      // primo controllo del PC tra 2 s
-    lastReport = now - REPORT_INTERVAL_MS + 5000UL; // primo invio tra 5 s
+    lastPoll = now - POLL_MS + 1000UL;              // primo contatto col server tra 1 s
   } else {
     noHardware = (Ethernet.hardwareStatus() == EthernetNoHardware);
     netState = (!noHardware && Ethernet.linkStatus() == LinkOFF) ? NET_NO_LINK : NET_DOWN;
@@ -331,87 +338,158 @@ void checkPc() {
   if (newState != pcState) {
     pcState = newState;
     Serial.println(pcState ? F("PC acceso") : F("PC spento"));
-    reportStatus(pcState ? "pc_on" : "pc_off");
+    poll(pcState ? "pc_on" : "pc_off");
   }
 }
 
-// ------------------------- invio al server --------------------------
+// ------------------------- firma dei messaggi -----------------------
 
-bool reportStatus(const char* event) {
-  if (netState != NET_UP || !serverIpValid) { lastReportOk = false; return false; }
-  lastReport = millis();
+// HMAC-SHA256 di a+b+c con la chiave, in 64 cifre esadecimali
+void hmacHex(const char* a, const char* b, const char* c, char out[65]) {
+  HmacSha256 mac;
+  uint8_t digest[32];
+  mac.begin(relayKey);
+  mac.update(a);
+  mac.update(b);
+  mac.update(c);
+  mac.finish(digest);
+  toHex(digest, 32, out);
+}
 
-  char body[230];
+void loadKey() {
+  char hex[65];
+  strncpy_P(hex, RELAY_KEY, sizeof(hex) - 1);
+  hex[64] = 0;
+  keyOk = parseKey(hex, relayKey);
+  if (keyOk) {
+    bool allZero = true;
+    for (byte i = 0; i < 32; i++) if (relayKey[i]) allZero = false;
+    if (allZero) keyOk = false;
+  }
+  if (!keyOk) {
+    Serial.println(F("ATTENZIONE: imposta RELAY_KEY in config.h (64 cifre esadecimali)!"));
+    lcdLine(1, F("Imposta chiave!"));
+    delay(3000);
+  }
+}
+
+// Numero di avvio salvato in EEPROM: rende unica ogni richiesta anche dopo un riavvio
+void loadBootCount() {
+  EEPROM.get(0, bootCount);
+  if (bootCount == 0xFFFFFFFFUL) bootCount = 0;
+  bootCount++;
+  EEPROM.put(0, bootCount);
+}
+
+// ------------------------- dialogo con il server --------------------
+
+// Legge la risposta HTTP: true se e' "200"; il corpo finisce in out.
+bool readResponse(EthernetClient& client, char* out, size_t size) {
+  char first[13];
+  byte col = 0, part = 0;  // part: 0 prima riga, 1 intestazioni, 2 corpo
+  size_t n = 0;
+  unsigned long t0 = millis();
+  while (millis() - t0 < 4000UL) {
+    wdt_reset();
+    if (!client.available()) {
+      if (!client.connected()) break;
+      continue;
+    }
+    char c = client.read();
+    if (part == 0) {
+      if (c == '\n') { first[col] = 0; part = 1; col = 0; }
+      else if (col < sizeof(first) - 1) first[col++] = c;
+    } else if (part == 1) {
+      if (c == '\n') { if (col == 0) part = 2; col = 0; }
+      else if (c != '\r') col = 1;
+    } else if (n < size - 1) {
+      out[n++] = c;
+    }
+  }
+  out[n] = 0;
+  if (part == 0) return false;
+  first[sizeof(first) - 1] = 0;
+  return strstr(first, " 200") != NULL;
+}
+
+// Un giro di domanda e risposta. 0 = errore, 1 = ok, 2 = nonce scaduto (da ripetere)
+byte exchange(const char* event) {
+  char msg[240];
+  char reqMac[65];
   IPAddress ip = Ethernet.localIP();
   long lastWolAge = hasWol ? (long)((millis() - lastWolMs) / 1000UL) : -1L;
-  snprintf_P(body, sizeof(body),
-             PSTR("token=%s&event=%s&uptime=%lu&wol=%u&last_wol=%ld&ignored=%u&badpw=%u"
-                  "&pc=%d&ip=%u.%u.%u.%u&net_restarts=%u&report_fails=%u"),
-             API_TOKEN, event, millis() / 1000UL, wolCount, lastWolAge, ignoredCount, badPwCount,
-             pcState, ip[0], ip[1], ip[2], ip[3], netRestarts, reportFails);
+  seq++;
+  int len = snprintf_P(msg, sizeof(msg),
+                       PSTR("v=2&b=%lu&q=%lu&n=%s&event=%s&uptime=%lu&wol=%u&last_wol=%ld"
+                            "&pc=%d&ip=%u.%u.%u.%u&net_restarts=%u&report_fails=%u"),
+                       bootCount, seq, nonce, event, millis() / 1000UL, wolCount, lastWolAge,
+                       pcState, ip[0], ip[1], ip[2], ip[3], netRestarts, reportFails);
+  hmacHex(msg, "", "", reqMac);
 
   EthernetClient client;
   client.setConnectionTimeout(3000);
   wdt_reset();
-  bool ok = false;
-  if (client.connect(serverIp, SERVER_PORT)) {
-    client.print(F("POST ")); client.print(SERVER_PATH); client.println(F(" HTTP/1.1"));
-    client.print(F("Host: ")); client.println(SERVER_HOST);
-    client.println(F("Content-Type: application/x-www-form-urlencoded"));
-    client.print(F("Content-Length: ")); client.println(strlen(body));
-    client.println(F("Connection: close"));
-    client.println();
-    client.print(body);
+  if (!client.connect(serverIp, SERVER_PORT)) return 0;
+  client.print(F("POST ")); client.print(SERVER_PATH); client.println(F(" HTTP/1.1"));
+  client.print(F("Host: ")); client.println(SERVER_HOST);
+  client.println(F("Content-Type: application/x-www-form-urlencoded"));
+  client.print(F("Content-Length: ")); client.println(len + 3 + 64);
+  client.println(F("Connection: close"));
+  client.println();
+  client.print(msg);
+  client.print(F("&h="));
+  client.print(reqMac);
 
-    // Legge la prima riga della risposta, es. "HTTP/1.1 204 No Content"
-    char line[16];
-    byte n = 0;
-    unsigned long t0 = millis();
-    while (millis() - t0 < 4000UL && n < sizeof(line) - 1) {
-      wdt_reset();
-      if (client.available()) {
-        char c = client.read();
-        if (c == '\n') break;
-        line[n++] = c;
-      } else if (!client.connected()) {
-        break;
-      }
-    }
-    line[n] = 0;
-    ok = (strstr(line, " 200") != NULL || strstr(line, " 204") != NULL);
-    client.stop();
+  // La risposta riusa il buffer: "n=<nonce>&ok=<0|1>&w=<0|1>&h=<firma>"
+  bool ok200 = readResponse(client, msg, sizeof(msg));
+  client.stop();
+  if (!ok200) return 0;
+
+  char* sig = strstr(msg, "&h=");
+  if (sig == NULL || strlen(sig + 3) < 64) return 0;
+  *sig = 0;
+  sig += 3;
+  // La firma della risposta copre anche la firma della nostra richiesta:
+  // una vecchia risposta registrata non vale per questa richiesta.
+  char expect[65];
+  hmacHex(reqMac, "&", msg, expect);
+  byte diff = 0;
+  for (byte i = 0; i < 64; i++) diff |= expect[i] ^ sig[i];
+  if (diff) {
+    Serial.println(F("Risposta del server con firma non valida: ignorata"));
+    return 0;
   }
 
+  char* amp = strchr(msg, '&');
+  if (strncmp_P(msg, PSTR("n="), 2) != 0 || amp == NULL || amp - msg - 2 < 1 || amp - msg - 2 > 16) return 0;
+  memcpy(nonce, msg + 2, amp - msg - 2);
+  nonce[amp - msg - 2] = 0;
+  if (strstr_P(msg, PSTR("&w=1")) != NULL) wakeRequested = true;
+  return strstr_P(msg, PSTR("&ok=1")) != NULL ? 1 : 2;
+}
+
+// Contatta il server: invia lo stato (con l'evento) e riceve l'eventuale comando di accensione
+bool poll(const char* event) {
+  if (netState != NET_UP || !serverIpValid || !keyOk) { lastReportOk = false; return false; }
+  lastPoll = millis();
+  byte r = exchange(event);
+  if (r == 2) r = exchange(event);  // primo contatto o server riavviato: riprova con il nonce nuovo
+  bool ok = (r == 1);
   lastReportOk = ok;
   if (ok) {
     everReported = true;
-    blinkLed(1, 15);
+    if (millis() - lastBlinkMs > 60000UL) {
+      lastBlinkMs = millis();
+      blinkLed(1, 15);
+    }
   } else {
     reportFails++;
-    Serial.println(F("Invio stato al server non riuscito"));
+    Serial.println(F("Contatto con il server non riuscito"));
   }
   return ok;
 }
 
-// ------------------------- magic packet -----------------------------
-
-bool isMagicForPc(const byte* p, int len) {
-  if (len < 102) return false;
-  for (int i = 0; i < 6; i++)
-    if (p[i] != 0xFF) return false;
-  for (int r = 0; r < 16; r++)
-    for (int i = 0; i < 6; i++)
-      if (p[6 + r * 6 + i] != pcMac[i]) return false;
-  return true;
-}
-
-bool passwordOk(const byte* p, int len) {
-  if (!REQUIRE_PASSWORD) return true;
-  if (len < 108) return false;
-  for (int i = 0; i < 6; i++)
-    if (p[102 + i] != WOL_PASSWORD[i]) return false;
-  return true;
-}
+// ------------------------- accensione del PC ------------------------
 
 bool sendMagicPacket() {
   byte packet[102];
@@ -423,57 +501,24 @@ bool sendMagicPacket() {
   return udpOut.endPacket() == 1;
 }
 
-void handlePackets() {
-  if (netState != NET_UP) return;
-  int size = udpIn.parsePacket();
-  if (size <= 0) return;
-
-  int len = udpIn.read(buf, sizeof(buf));
-  while (udpIn.available()) udpIn.read();
-  IPAddress from = udpIn.remoteIP();
-  if (from == Ethernet.localIP()) return;  // pacchetti inviati dall'Arduino stesso
-
-  Serial.print(F("Pacchetto da ")); Serial.print(from);
-  Serial.print(F(" (")); Serial.print(size); Serial.println(F(" byte)"));
-
-  if (!isMagicForPc(buf, len)) {
-    ignoredCount++;
-    Serial.println(F("  Ignorato: non e' per il PC"));
-    showMessage(F("Pacchetto ignor."));
-    blinkLed(1, 50);
-    return;
-  }
-  if (!passwordOk(buf, len)) {
-    badPwCount++;
-    Serial.println(F("  Ignorato: password errata"));
-    showMessage(F("Password errata"));
-    blinkLed(1, 50);
-    return;
-  }
-  if (hasWol && millis() - lastWolMs < DUPLICATE_WINDOW_MS) {
-    return;  // copia dello stesso comando inviata dall'app: nessun messaggio
-  }
+void wakePc() {
   if (hasWol && millis() - lastWolMs < MIN_WOL_INTERVAL_MS) {
-    ignoredCount++;
-    Serial.println(F("  Ignorato: troppo presto"));
-    showMessage(F("Attendi 30 s"));
-    blinkLed(1, 50);
+    Serial.println(F("Accensione ignorata: l'ultima e' di meno di 30 s fa"));
     return;
   }
-
   if (sendMagicPacket()) {
     wolCount++;
     lastWolMs = millis();
     hasWol = true;
-    Serial.println(F("  Valido: PC svegliato"));
+    Serial.println(F("Accensione richiesta dal server: PC svegliato"));
     if (BACKLIGHT_MS) backlightOn();
     page = 0;
     showStatus();
     blinkLed(3, 120);
-    reportStatus("wol");
+    poll("wol");
     lastPcCheck = millis() - PC_CHECK_MS + 20000UL;  // ricontrolla il PC tra 20 s
   } else {
-    Serial.println(F("  ERRORE nell'invio del broadcast"));
+    Serial.println(F("ERRORE nell'invio del broadcast"));
     showMessage(F("Errore invio!"));
   }
 }
@@ -492,21 +537,15 @@ void setup() {
   lcd.begin(16, 2);
   backlightOn();
   lcdLine(0, F("Relay WoL"));
-  Serial.println(F("--- Relay Wake on LAN (monitoraggio remoto) ---"));
+  Serial.println(F("--- Relay Wake on LAN (server di controllo) ---"));
 
-  if (REQUIRE_PASSWORD) {
-    bool allZero = true;
-    for (int i = 0; i < 6; i++) if (WOL_PASSWORD[i] != 0) allZero = false;
-    if (allZero) {
-      Serial.println(F("ATTENZIONE: imposta WOL_PASSWORD nello sketch!"));
-      lcdLine(1, F("Imposta password"));
-      delay(3000);
-    }
-  }
+  loadKey();
+  loadBootCount();
+  Serial.print(F("Avvio n. ")); Serial.println(bootCount);
 
   delay(500);
   startNetwork();
-  if (netState == NET_UP) reportStatus("boot");
+  if (netState == NET_UP) poll("boot");
 }
 
 // ------------------------------ loop --------------------------------
@@ -515,12 +554,16 @@ void loop() {
   wdt_reset();
 
   checkNetwork();
-  handlePackets();
   checkPc();
   updateLed();
 
-  if (netState == NET_UP && millis() - lastReport > REPORT_INTERVAL_MS) {
-    reportStatus("status");
+  if (wakeRequested) {
+    wakeRequested = false;
+    wakePc();
+  }
+
+  if (netState == NET_UP && millis() - lastPoll > (lastReportOk ? POLL_MS : POLL_RETRY_MS)) {
+    poll("status");
   }
 
   // Display: aggiorna ogni secondo, cambia pagina ogni 3 secondi
