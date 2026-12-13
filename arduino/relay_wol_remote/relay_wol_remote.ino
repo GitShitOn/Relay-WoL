@@ -412,6 +412,15 @@ bool readResponse(EthernetClient& client, char* out, size_t size) {
   return strstr(first, " 200") != NULL;
 }
 
+// true se la risposta contiene il campo keyP (in PROGMEM, es. "&w=") con valore esattamente "1":
+// "&w=10" o "&w=1x" non valgono.
+bool flagIsOne(const char* msg, const char* keyP) {
+  const char* p = strstr_P(msg, keyP);
+  if (p == NULL) return false;
+  p += strlen_P(keyP);
+  return p[0] == '1' && (p[1] == '&' || p[1] == 0);
+}
+
 // Un giro di domanda e risposta. 0 = errore, 1 = ok, 2 = nonce scaduto (da ripetere)
 byte exchange(const char* event) {
   char msg[240];
@@ -424,6 +433,10 @@ byte exchange(const char* event) {
                             "&pc=%d&ip=%u.%u.%u.%u&net_restarts=%u&report_fails=%u"),
                        bootCount, seq, nonce, event, millis() / 1000UL, wolCount, lastWolAge,
                        pcState, ip[0], ip[1], ip[2], ip[3], netRestarts, reportFails);
+  // snprintf restituisce la lunghezza che avrebbe avuto il testo intero: se non e' entrato
+  // nel buffer, Content-Length sarebbe sbagliato. Non succede con i valori attuali (circa
+  // 170 caratteri al massimo), ma meglio non inviare niente che una richiesta troncata.
+  if (len < 0 || len >= (int)sizeof(msg)) return 0;
   hmacHex(msg, "", "", reqMac);
 
   EthernetClient client;
@@ -464,8 +477,8 @@ byte exchange(const char* event) {
   if (strncmp_P(msg, PSTR("n="), 2) != 0 || amp == NULL || amp - msg - 2 < 1 || amp - msg - 2 > 16) return 0;
   memcpy(nonce, msg + 2, amp - msg - 2);
   nonce[amp - msg - 2] = 0;
-  if (strstr_P(msg, PSTR("&w=1")) != NULL) wakeRequested = true;
-  return strstr_P(msg, PSTR("&ok=1")) != NULL ? 1 : 2;
+  if (flagIsOne(msg, PSTR("&w="))) wakeRequested = true;
+  return flagIsOne(msg, PSTR("&ok=")) ? 1 : 2;
 }
 
 // Contatta il server: invia lo stato (con l'evento) e riceve l'eventuale comando di accensione
