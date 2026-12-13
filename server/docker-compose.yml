@@ -8,6 +8,8 @@ services:
       - TZ=Europe/Rome
     ports:
       # Porta per l'Arduino (HTTP semplice): deve essere raggiungibile da internet.
+      # Consigliato: farla passare da Caddy (server/README.md, sezione 4); in quel caso
+      # questa riga diventa "127.0.0.1:8082:8081".
       - "8081:8081"
       # Pagina web: esposta solo sul server stesso, da pubblicare dietro un
       # reverse proxy con HTTPS (vedi README). Se non hai un reverse proxy e vuoi

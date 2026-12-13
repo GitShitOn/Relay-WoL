@@ -20,6 +20,7 @@ import base64
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 import secrets
@@ -29,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 RELAY_KEY_HEX = os.environ.get("RELAY_KEY", "").strip()
-WEB_USER = os.environ.get("WEB_USER", "admin")
+WEB_USER = os.environ.get("WEB_USER", "")
 WEB_PASS = os.environ.get("WEB_PASS", "")
 INGEST_PORT = int(os.environ.get("INGEST_PORT", "8081"))
 WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
@@ -40,6 +41,13 @@ WAKE_MIN_INTERVAL = 30   # secondi tra due accensioni dal sito
 WAKE_TTL = 60            # un comando non ritirato dal relay entro questo tempo scade
 SAVE_EVERY = 60          # salvataggio dello stato su disco (subito se c'e' un evento)
 BAD_SIG_EVENT_EVERY = 600
+INGEST_TIMEOUT = 10      # secondi: chi resta fermo piu' a lungo su una connessione viene chiuso
+WEB_TIMEOUT = 15
+INGEST_MAX_CONN = 16     # connessioni aperte contemporaneamente, oltre vengono rifiutate
+WEB_MAX_CONN = 32
+LOGIN_MAX_FAILS = 5      # password sbagliate dallo stesso IP...
+LOGIN_WINDOW = 600       # ...entro 10 minuti...
+LOGIN_BLOCK = 900        # ...bloccano quell'IP per 15 minuti
 
 EVENT_LABELS = {
     "boot": "Relay avviato",
@@ -50,6 +58,7 @@ EVENT_LABELS = {
     "wake_web": "Accensione richiesta dal sito",
     "wake_expired": "Richiesta di accensione scaduta: il relay non l'ha ritirata",
     "bad_sig": "Ricevuta una richiesta con firma non valida",
+    "login_block": "Bloccato un IP dopo troppe password sbagliate",
 }
 INT_FIELDS = ("b", "q", "uptime", "wol", "last_wol", "pc", "net_restarts", "report_fails")
 
@@ -62,7 +71,10 @@ runtime = {
     "last_press": 0,
     "last_save": 0,
     "last_bad_sig_event": 0,
+    "last_login_event": 0,
+    "last_bq": (None, -1),          # numero di avvio (b) e di messaggio (q) dell'ultima richiesta firmata
 }
+login_fails = {}  # ip -> [password sbagliate, inizio della finestra, bloccato fino a]
 
 
 def load_state():
@@ -106,10 +118,52 @@ def expire_wake(now):
         save_state()
 
 
+def client_ip(handler):
+    """IP di chi fa la richiesta. Dietro un reverse proxy (che si collega da un indirizzo
+    locale o privato) e' l'ultimo di X-Forwarded-For, cioe' quello aggiunto dal proxy."""
+    peer = handler.client_address[0]
+    try:
+        addr = ipaddress.ip_address(peer)
+        behind_proxy = addr.is_private or addr.is_loopback
+    except ValueError:
+        behind_proxy = False
+    if behind_proxy:
+        forwarded = handler.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
+        if forwarded:
+            return forwarded[:45]
+    return peer
+
+
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer con un numero massimo di connessioni contemporanee: un'ondata
+    di connessioni non puo' creare thread all'infinito ed esaurire la memoria."""
+
+    def __init__(self, address, handler, max_conn):
+        super().__init__(address, handler)
+        self._slots = threading.BoundedSemaphore(max_conn)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)  # troppe connessioni aperte: chiude subito
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 # ------------------------------------------------------- canale con l'Arduino
 
 class IngestHandler(BaseHTTPRequestHandler):
     server_version = "relay-monitor"
+    timeout = INGEST_TIMEOUT
 
     def log_message(self, fmt, *args):
         pass  # niente log a ogni richiesta dell'Arduino
@@ -132,7 +186,10 @@ class IngestHandler(BaseHTTPRequestHandler):
             return self._reply(400)
         if length <= 0 or length > 1024:
             return self._reply(400)
-        raw = self.rfile.read(length).decode("ascii", "replace")
+        try:
+            raw = self.rfile.read(length).decode("ascii")  # l'Arduino invia solo ASCII
+        except UnicodeDecodeError:
+            return self._reply(400)
 
         # Firma della richiesta: "...campi...&h=<hmac dei campi>"
         signed, sep, req_mac = raw.rpartition("&h=")
@@ -141,11 +198,16 @@ class IngestHandler(BaseHTTPRequestHandler):
             now = time.time()
             with lock:
                 state["bad_sig"] = state.get("bad_sig", 0) + 1
-                if now - runtime["last_bad_sig_event"] > BAD_SIG_EVENT_EVERY:
+                # Disco e log solo insieme all'evento (al massimo ogni 10 minuti): chi
+                # manda richieste a raffica senza la chiave non puo' riempirli.
+                log = now - runtime["last_bad_sig_event"] > BAD_SIG_EVENT_EVERY
+                if log:
                     runtime["last_bad_sig_event"] = now
                     add_event("bad_sig", int(now))
-                save_state()
-            print(f"Firma non valida da {self.client_address[0]}", flush=True)
+                    save_state()
+                total = state["bad_sig"]
+            if log:
+                print(f"Firma non valida da {client_ip(self)} ({total} in totale)", flush=True)
             return self._reply(403)
 
         form = parse_qs(signed)
@@ -161,8 +223,21 @@ class IngestHandler(BaseHTTPRequestHandler):
 
         now = time.time()
         with lock:
+            # Una richiesta firmata ma gia' vista (stesso avvio, numero di messaggio non
+            # crescente) e' un messaggio intercettato e rimandato: rifiutata senza cambiare
+            # il nonce, cosi' il relay non perde la sincronia.
+            last_b, last_q = runtime["last_bq"]
+            if status["b"] == last_b and status["q"] <= last_q:
+                replay = True
+            else:
+                replay = False
+                runtime["last_bq"] = (status["b"], status["q"])
+        if replay:
+            return self._reply(409)
+
+        with lock:
             # Il nonce vale una volta sola: una richiesta copiata non viene accettata.
-            accepted = hmac.compare_digest(nonce, runtime["nonce"])
+            accepted = hmac.compare_digest(nonce.encode("utf-8"), runtime["nonce"].encode("ascii"))
             runtime["nonce"] = secrets.token_hex(8)
             wake = 0
             if accepted:
@@ -267,12 +342,15 @@ def render_page(msg=""):
     if pending is not None:
         label, disabled = f"In attesa del relay… ({fmt_age(now - pending)})", True
     elif pc_on:
-        label, disabled = "Il PC è già acceso", True
+        # Con il PC in sospensione la scheda di rete puo' rispondere all'ARP al posto del
+        # PC (ARP offload), che quindi risulta acceso: il pulsante resta usabile.
+        label, disabled = "Il PC risulta acceso · Invia comunque", False
     else:
         label, disabled = "Accendi il PC", False
+    btn_cls = ' class="secondary"' if pc_on and pending is None else ""
     wake_html = (
         '<form method="post" action="/wake" class="wake">'
-        f'<button type="submit"{" disabled" if disabled else ""}>{html.escape(label)}</button></form>'
+        f'<button type="submit"{btn_cls}{" disabled" if disabled else ""}>{html.escape(label)}</button></form>'
     )
 
     rows = [
@@ -319,6 +397,7 @@ h2{{font-size:15px;font-weight:600;margin:0 0 8px}}
 footer{{color:#8a8578;font-size:12px;margin-top:12px}}
 .wake{{margin:0 0 16px}}
 .wake button{{width:100%;padding:14px;font-size:16px;font-weight:600;border:0;border-radius:12px;background:#2f7d32;color:#fff;cursor:pointer}}
+.wake button.secondary{{background:#6b6659}}
 .wake button:disabled{{background:#c9c5b8;color:#6b6659;cursor:default}}
 .notice{{padding:10px 14px;border-radius:12px;font-size:14px;margin:0 0 12px;background:#fff;border:1px solid #e4e1d6}}
 .notice.ok{{color:#2f7d32}} .notice.warn{{color:#a86b00}} .notice.bad{{color:#c62828}}
@@ -354,21 +433,78 @@ def request_wake():
     return "queued" if online else "offline"
 
 
+def login_failed(ip, now):
+    """Conta una password sbagliata. Restituisce True se ora l'IP e' bloccato."""
+    with lock:
+        if ip not in login_fails and len(login_fails) >= 1000:
+            # Niente crescita infinita: toglie le voci scadute, se non basta la piu' vecchia.
+            for k in [k for k, e in login_fails.items() if e[2] <= now and now - e[1] > LOGIN_WINDOW]:
+                del login_fails[k]
+            if len(login_fails) >= 1000:
+                del login_fails[min(login_fails, key=lambda k: login_fails[k][1])]
+        entry = login_fails.get(ip)
+        if entry is None or now - entry[1] > LOGIN_WINDOW:
+            entry = login_fails[ip] = [0, now, 0]
+        entry[0] += 1
+        if entry[0] < LOGIN_MAX_FAILS:
+            return False
+        entry[:] = [0, now, now + LOGIN_BLOCK]
+        if now - runtime["last_login_event"] > BAD_SIG_EVENT_EVERY:
+            runtime["last_login_event"] = now
+            add_event("login_block", int(now))
+            save_state()
+    print(f"IP {ip} bloccato per {LOGIN_BLOCK // 60} minuti: troppe password sbagliate", flush=True)
+    return True
+
+
+def login_blocked_for(ip, now):
+    """Secondi di blocco rimasti per questo IP (0 se non e' bloccato)."""
+    with lock:
+        entry = login_fails.get(ip)
+        return max(0, int(entry[2] - now)) if entry else 0
+
+
 class WebHandler(BaseHTTPRequestHandler):
     server_version = "relay-monitor"
+    timeout = WEB_TIMEOUT
 
     def log_message(self, fmt, *args):
         pass
 
-    def _authorized(self):
+    def _credentials_ok(self):
+        """True: credenziali giuste; False: sbagliate; None: il browser non le ha ancora inviate."""
         header = self.headers.get("Authorization", "")
-        if not header.startswith("Basic ") or not WEB_PASS:
-            return False
+        if not header.startswith("Basic "):
+            return None
         try:
-            user, _, pwd = base64.b64decode(header[6:]).decode("utf-8").partition(":")
-        except (ValueError, UnicodeDecodeError):
+            # Confronto in bytes: compare_digest non accetta stringhe con caratteri non ASCII.
+            user, sep, pwd = base64.b64decode(header[6:], validate=True).partition(b":")
+        except ValueError:  # base64 non valido (binascii.Error) o caratteri non ASCII
             return False
-        return hmac.compare_digest(user, WEB_USER) and hmac.compare_digest(pwd, WEB_PASS)
+        if not sep:
+            return False
+        user_ok = hmac.compare_digest(user, WEB_USER.encode("utf-8"))
+        pass_ok = hmac.compare_digest(pwd, WEB_PASS.encode("utf-8"))
+        return user_ok and pass_ok
+
+    def _login(self):
+        """Controlla utente e password. Se non vanno bene risponde (401 o 429) e da' False."""
+        ip = client_ip(self)
+        now = time.time()
+        wait = login_blocked_for(ip, now)
+        if wait:
+            self._send(429, "Troppi tentativi sbagliati: riprova più tardi.",
+                       "text/plain; charset=utf-8", {"Retry-After": str(wait)})
+            return False
+        ok = self._credentials_ok()
+        if ok:
+            with lock:
+                login_fails.pop(ip, None)
+            return True
+        if ok is False:
+            login_failed(ip, now)
+        self._deny()
+        return False
 
     def _send(self, code, body, ctype="text/html; charset=utf-8", extra=None):
         data = body.encode("utf-8")
@@ -397,8 +533,8 @@ class WebHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path)
         if path.path == "/health":
             return self._send(200, "ok", "text/plain")
-        if not self._authorized():
-            return self._deny()
+        if not self._login():
+            return
         if path.path == "/":
             msg = parse_qs(path.query).get("wake", [""])[0]
             return self._send(200, render_page(msg))
@@ -409,8 +545,8 @@ class WebHandler(BaseHTTPRequestHandler):
         self._send(404, "Non trovato", "text/plain")
 
     def do_POST(self):
-        if not self._authorized():
-            return self._deny()
+        if not self._login():
+            return
         if self.path != "/wake":
             return self._send(404, "Non trovato", "text/plain")
         if not self._same_origin():
@@ -427,11 +563,17 @@ def main():
         RELAY_KEY = b""
     if len(RELAY_KEY) != 32 or not any(RELAY_KEY):
         raise SystemExit("Imposta RELAY_KEY nel file .env: 64 cifre esadecimali (openssl rand -hex 32).")
-    if not WEB_PASS:
-        raise SystemExit("Imposta WEB_PASS nel file .env.")
+    if not WEB_USER or not WEB_PASS:
+        raise SystemExit("Imposta WEB_USER e WEB_PASS nel file .env.")
+    if WEB_USER.lower() in ("admin", "root", "user", "relay"):
+        print(f"ATTENZIONE: WEB_USER '{WEB_USER}' e' tra i primi nomi che si provano, scegline un altro.", flush=True)
+    if len(WEB_PASS) < 16:
+        print("ATTENZIONE: WEB_PASS e' corta, usane una di almeno 16 caratteri (openssl rand -base64 18).", flush=True)
     load_state()
-    ingest = ThreadingHTTPServer(("0.0.0.0", INGEST_PORT), IngestHandler)
-    web = ThreadingHTTPServer(("0.0.0.0", WEB_PORT), WebHandler)
+    last = state.get("status") or {}
+    runtime["last_bq"] = (last.get("b"), last.get("q", -1))
+    ingest = BoundedHTTPServer(("0.0.0.0", INGEST_PORT), IngestHandler, INGEST_MAX_CONN)
+    web = BoundedHTTPServer(("0.0.0.0", WEB_PORT), WebHandler, WEB_MAX_CONN)
     threading.Thread(target=ingest.serve_forever, daemon=True).start()
     print(f"Canale con l'Arduino sulla porta {INGEST_PORT}, pagina web sulla porta {WEB_PORT}", flush=True)
     web.serve_forever()

@@ -134,7 +134,9 @@ semplice, protetto a livello di applicazione:
   non si può né accendere il PC né falsare lo stato.
 - **Niente riuso delle richieste**: ogni risposta del server contiene un numero usa e getta
   (nonce) che l'Arduino deve inserire nella richiesta successiva. Una richiesta intercettata e
-  rimandata ha un nonce già usato e viene rifiutata.
+  rimandata ha un nonce già usato e viene rifiutata. Il server controlla anche che il numero
+  di messaggio cresca sempre: una richiesta già vista viene scartata senza cambiare il nonce,
+  così non fa perdere la sincronia all'Arduino.
 - **Niente riuso delle risposte**: la firma di ogni risposta comprende la firma della richiesta
   a cui risponde, che contiene un numero di avvio salvato in EEPROM e un numero di messaggio.
   Una vecchia risposta "accendi" registrata non vale per nessuna richiesta nuova.
@@ -142,7 +144,11 @@ semplice, protetto a livello di applicazione:
   lo stato (PC acceso o spento, IP locale), ma non modificarlo. Chi blocca il traffico può
   impedire l'accensione, ma non provocarla.
 - Sul router di casa non c'è nessuna porta aperta. La pagina web è dietro HTTPS e password, e il
-  pulsante rifiuta le richieste che arrivano da altri siti (CSRF).
+  pulsante rifiuta le richieste che arrivano da altri siti (CSRF). Dopo 5 password sbagliate
+  in 10 minuti, l'IP viene bloccato per 15 minuti.
+- Il server chiude le connessioni lente e ne accetta un numero limitato alla volta, e le
+  richieste con firma sbagliata non scrivono su disco a ogni tentativo. Per proteggere anche
+  la porta 8081 dalle connessioni lentissime, falla passare da Caddy (vedi `server/README.md`).
 - `config.h` e `server/.env` sono esclusi da git: tieni la chiave solo lì.
 
 ## Problemi noti
@@ -151,6 +157,8 @@ semplice, protetto a livello di applicazione:
   `arduino/test/test_pin_spi` aiuta a capire se il problema è l'Arduino o lo shield.
 - **Connessione instabile** con il modulo a cavetti: di solito è l'alimentazione. Collega 5V e
   GND del modulo vicino a quelli dell'Arduino e usa un caricatore da almeno 1 A.
+- **PC sospeso che risulta "acceso"**: molte schede di rete rispondono all'ARP al posto del PC
+  in sospensione. Il pulsante sulla pagina resta comunque usabile (*Invia comunque*).
 - **PC sempre "acceso"**: i chip WIZnet saltano la richiesta ARP se la destinazione è la stessa
   dell'invio precedente. Lo sketch, prima di ogni controllo, invia un byte in broadcast (porta 9999)
   così la richiesta ARP verso il PC viene ripetuta davvero.
