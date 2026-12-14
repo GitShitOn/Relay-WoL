@@ -162,6 +162,10 @@ semplice, protetto a livello di applicazione:
 - **PC sempre "acceso"**: i chip WIZnet saltano la richiesta ARP se la destinazione è la stessa
   dell'invio precedente. Lo sketch, prima di ogni controllo, invia un byte in broadcast (porta 9999)
   così la richiesta ARP verso il PC viene ripetuta davvero.
+- **Display con simboli strani** (Ω, ε, righe `≡`) mentre il relay funziona: un disturbo sul
+  pin E ha sfasato l'LCD, che lavora a 4 bit. Lo sketch lo reinizializza ogni minuto
+  (`LCD_REINIT_MS`), quindi torna a posto da solo; per ridurre i disturbi usa cavetti corti
+  e un condensatore da 100 nF (più 10–100 µF) tra 5V e GND vicino al display.
 
 ## Crediti
 

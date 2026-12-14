@@ -58,6 +58,7 @@ const unsigned long CHIP_CHECK_MS = 60000UL;
 const unsigned long DHCP_MAINTAIN_MS = 10000UL;
 const unsigned long NET_RETRY_MS = 30000UL;
 const unsigned long PAGE_MS = 3000UL;                // cambio pagina della seconda riga del display
+const unsigned long LCD_REINIT_MS = 60000UL;         // reinizializza il display (ripara caratteri strani)
 
 // Retroilluminazione: 0 = sempre accesa; altrimenti si spegne dopo questi ms
 // e si riaccende per lo stesso tempo a ogni accensione inviata.
@@ -586,6 +587,14 @@ void loop() {
     if (millis() - lastPage > PAGE_MS) {
       lastPage = millis();
       page = (page + 1) % 3;
+    }
+    // In modalita' a 4 bit un disturbo sul pin E puo' sfasare il display
+    // (simboli strani): reinizializzarlo ogni tanto lo rimette a posto.
+    // Non durante un messaggio temporaneo, che altrimenti verrebbe cancellato.
+    static unsigned long lastLcdInit = 0;
+    if (millis() - lastLcdInit > LCD_REINIT_MS && (long)(millis() - msgUntil) >= 0) {
+      lastLcdInit = millis();
+      lcd.begin(16, 2);
     }
     showTopLine();
     if ((long)(millis() - msgUntil) >= 0) showStatus();
